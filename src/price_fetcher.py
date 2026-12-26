@@ -32,7 +32,7 @@ def fetch(
     Return {symbol: current_price} for all requested symbols.
 
     Prices are served from cache if fresh enough; stale or missing
-    symbols are fetched from yfinance in a single batch request.
+    symbols are fetched from yfinance one at a time.
     """
     cache_path = Path(cache_path)
     cache = _load_cache(cache_path)
@@ -77,35 +77,26 @@ def _is_stale(cache: dict, symbol: str, cutoff: datetime) -> bool:
 
 
 def _fetch_from_yfinance(symbols: List[str]) -> Dict[str, float]:
-    """Batch-fetch latest prices. Falls back to per-ticker if batch fails."""
+    """Fetch latest prices serially, falling back to fast_info per ticker."""
     prices: Dict[str, float] = {}
 
-    try:
-        # Batch download: period='1d' returns one row per symbol
-        data = yf.download(symbols, period="1d", auto_adjust=True, progress=False)
-        if not data.empty:
-            close = data["Close"] if "Close" in data.columns else data.iloc[:, 0]
-            # When multiple symbols, close is a DataFrame; single symbol is a Series
-            if hasattr(close, "columns"):
-                for sym in symbols:
-                    sym_upper = sym.upper()
-                    # yfinance may return the symbol as-is or uppercased
-                    col = next((c for c in close.columns if str(c).upper() == sym_upper), None)
-                    if col is not None:
-                        val = close[col].dropna()
-                        if not val.empty:
-                            prices[sym_upper] = float(val.iloc[-1])
-            else:
-                # Single-symbol Series
+    for symbol in symbols:
+        try:
+            data = yf.download(
+                symbol, period="1d", auto_adjust=True, progress=False, threads=False
+            )
+            if not data.empty:
+                close = data["Close"] if "Close" in data.columns else data.iloc[:, 0]
+                if hasattr(close, "columns"):
+                    close = close.iloc[:, 0]
                 val = close.dropna()
-                if not val.empty and symbols:
-                    prices[symbols[0].upper()] = float(val.iloc[-1])
-    except Exception as e:
-        warnings.warn(f"Batch yfinance fetch failed ({e}); falling back to per-ticker.")
+                if not val.empty:
+                    prices[symbol.upper()] = float(val.iloc[-1])
+        except Exception as e:
+            warnings.warn(f"yfinance download failed for {symbol} ({e}); trying fast_info.")
 
-    # Fall back for any that weren't captured by the batch
-    missing = [s for s in symbols if s.upper() not in prices]
-    for symbol in missing:
+        if symbol.upper() in prices:
+            continue
         try:
             ticker = yf.Ticker(symbol)
             fi = ticker.fast_info
