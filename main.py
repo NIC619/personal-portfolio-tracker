@@ -13,6 +13,7 @@ Usage:
     python main.py --from 2023-03-09                  # Realized P&L from this date onward
     python main.py --to 2025-05-31                    # Portfolio state and P&L up to this date
     python main.py --from 2024-01-01 --to 2024-12-31  # Full year range
+    python main.py --merge new.csv                     # Merge an incremental broker export
 """
 
 from __future__ import annotations
@@ -45,6 +46,8 @@ def _parse_args() -> argparse.Namespace:
                         help="Realized P&L start date (inclusive)")
     parser.add_argument("--to",   dest="date_to",   metavar="YYYY-MM-DD",
                         help="Portfolio snapshot and P&L end date (inclusive)")
+    parser.add_argument("--merge", metavar="NEW.csv", help="Merge a new Firstrade or Schwab CSV export")
+    parser.add_argument("--force", action="store_true", help="Allow a merge with a date gap or range warning")
     return parser.parse_args()
 
 
@@ -77,6 +80,17 @@ def _load_config(path: str) -> dict:
 
 def main() -> None:
     args = _parse_args()
+    if args.force and not args.merge:
+        sys.exit("--force requires --merge")
+    if args.merge:
+        from src.export_merger import MergeError, merge_export
+
+        try:
+            merge_export(args.merge, force=args.force)
+        except (OSError, MergeError) as exc:
+            sys.exit(f"Error: {exc}")
+        return
+
     config = _load_config(args.config)
 
     date_from = _parse_date_arg(args.date_from, "--from")

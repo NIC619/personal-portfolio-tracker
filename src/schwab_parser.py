@@ -25,6 +25,7 @@ is newest-first and does not preserve intraday order).
 from __future__ import annotations
 
 import csv
+import re
 from collections import deque
 from datetime import datetime
 from pathlib import Path
@@ -129,7 +130,8 @@ def _load_rows(path: Path) -> List[dict]:
 
 def _parse_date(date_str: str) -> datetime:
     try:
-        return datetime.strptime(date_str, "%m/%d/%Y")
+        first_date = re.split(r"\s+as of\s+", date_str.strip(), maxsplit=1, flags=re.I)[0]
+        return datetime.strptime(first_date, "%m/%d/%Y")
     except ValueError:
         raise ValueError(f"Unrecognized date format: {date_str!r} (expected MM/DD/YYYY)")
 

@@ -66,7 +66,36 @@ python main.py --to 2025-05-31
 
 # Realized P&L from a start date onward
 python main.py --from 2025-01-01
+
+# Add an incremental broker export (Firstrade or Schwab, detected from its header)
+python main.py --merge ~/Downloads/recent_transactions.csv
 ```
+
+### Merging incremental exports
+
+After the first full-history export, you can export only the recent months. Include
+some overlap with the existing file. `--merge` detects the broker from the CSV
+header and updates `data/firstrade_export.csv` or `data/schwab_export.csv`.
+
+The merge keeps existing rows **before the new file's first transaction day** and
+then appends **every** row from the new file, including identical trades. The new
+file replaces the entire overlapping period; make sure it covers all transactions
+from its first day onward. Rows retain the broker's CSV columns and date format.
+
+Before writing, the command prints the old, new and merged date ranges. It stops
+without changing files if the new range starts before the old range, starts more
+than 3 calendar days after the old range ends, or ends before the old range ends.
+Use `--force` to proceed after reviewing a warning:
+
+```bash
+python main.py --merge ~/Downloads/recent_transactions.csv --force
+```
+
+The previous export is backed up as `data/<broker>_export.YYYY-MM-DD.csv` before
+the merged file is written. If that day's backup already exists, the merge stops
+without overwriting it. If no export exists yet, `--merge` saves the new file as
+the initial export. To preserve FIFO cost basis, the first export still needs
+the full available trade history.
 
 ### All flags
 
@@ -78,6 +107,8 @@ python main.py --from 2025-01-01
 | `--from YYYY-MM-DD` | Realized P&L start date (inclusive) |
 | `--to YYYY-MM-DD` | Portfolio snapshot and P&L end date (inclusive) |
 | `--no-prices` | Skip yfinance fetch, use cached prices |
+| `--merge NEW.csv` | Merge a new broker CSV export into the existing one |
+| `--force` | Permit a merge despite a date range warning (requires `--merge`) |
 | `--config PATH` | Path to config file (default: `config.yaml`) |
 
 ## Project Structure
