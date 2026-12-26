@@ -1,13 +1,7 @@
-schwab:
-  app_key: YOUR_APP_KEY
-  app_secret: YOUR_APP_SECRET
-  token_path: ./data/schwab_token.json
-  callback_url: https://127.0.0.1:8182
-  csv_path: ./data/schwab_export.csv
-
+# Optional. Without a config.yaml, these defaults are used.
+# Relative paths are relative to this file.
 firstrade:
-  csv_path: ./data/firstrade_export.csv
+  csv_path: data/firstrade_export.csv
 
-display:
-  currency: USD
-  show_zero_positions: false
+schwab:
+  csv_path: data/schwab_export.csv

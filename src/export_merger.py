@@ -4,14 +4,17 @@ from __future__ import annotations
 
 import csv
 import os
-import re
 import shutil
 import tempfile
-from datetime import date, datetime
+from datetime import date
 from pathlib import Path
+from typing import Mapping
+
+from src import firstrade_parser, schwab_parser
 
 
 GAP_DAYS = 3
+_PARSERS = {"firstrade": firstrade_parser, "schwab": schwab_parser}
 
 
 class MergeError(ValueError):
@@ -26,22 +29,6 @@ def _broker(header: list[str]) -> tuple[str, str]:
     raise MergeError("Unrecognized broker CSV header; expected a Firstrade or Schwab export.")
 
 
-def _date(value: str, broker: str) -> date:
-    value = value.strip()
-    if broker == "schwab":
-        match = re.match(r"^(\d{1,2}/\d{1,2}/\d{4})(?:\s+as of\s+\d{1,2}/\d{1,2}/\d{4})?$", value, re.I)
-        if not match:
-            raise MergeError(f"Invalid Schwab Date: {value!r}")
-        value = match.group(1)
-        fmt = "%m/%d/%Y"
-    else:
-        fmt = "%Y-%m-%d"
-    try:
-        return datetime.strptime(value, fmt).date()
-    except ValueError as exc:
-        raise MergeError(f"Invalid {broker} date: {value!r}") from exc
-
-
 def _read(path: Path) -> tuple[str, str, list[str], list[tuple[date, dict[str, str]]]]:
     with path.open(newline="", encoding="utf-8-sig") as file:
         reader = csv.DictReader(file)
@@ -49,9 +36,15 @@ def _read(path: Path) -> tuple[str, str, list[str], list[tuple[date, dict[str, s
         broker, date_column = _broker(header)
         rows = []
         for line, row in enumerate(reader, start=2):
+            if broker == "schwab" and schwab_parser.is_footer(row):
+                continue  # a total for the old range would be wrong after merging
             if None in row or any(value is None for value in row.values()):
                 raise MergeError(f"Malformed CSV row at {path}:{line}")
-            rows.append((_date(row[date_column], broker), row))
+            try:
+                day = _PARSERS[broker].parse_date(row[date_column])
+            except ValueError as exc:
+                raise MergeError(f"{exc} at {path}:{line}") from exc
+            rows.append((day, row))
     if not rows:
         raise MergeError(f"No dated rows in {path}")
     return broker, date_column, header, rows
@@ -62,11 +55,15 @@ def _range(rows: list[tuple[date, dict[str, str]]]) -> tuple[date, date]:
     return min(dates), max(dates)
 
 
-def merge_export(new_path: str | Path, data_dir: str | Path = "data", force: bool = False) -> Path:
-    """Replace the overlap from its first day onward, preserving every new row."""
+def merge_export(new_path: str | Path, destinations: Mapping[str, Path], force: bool = False) -> Path:
+    """Replace the overlap from its first day onward, preserving every new row.
+
+    `destinations` maps each broker to its existing export. The new file's
+    header decides which one is updated.
+    """
     new_path = Path(new_path)
     broker, _, header, new_rows = _read(new_path)
-    destination = Path(data_dir) / f"{broker}_export.csv"
+    destination = Path(destinations[broker])
     if new_path.resolve() == destination.resolve():
         raise MergeError("The new file is already the destination export.")
 
@@ -99,7 +96,7 @@ def merge_export(new_path: str | Path, data_dir: str | Path = "data", force: boo
         print("Forcing merge despite: " + "; ".join(issues))
 
     if destination.exists():
-        backup = destination.with_name(f"{broker}_export.{date.today():%Y-%m-%d}.csv")
+        backup = destination.with_name(f"{destination.stem}.{date.today():%Y-%m-%d}.csv")
         if backup.exists():
             raise MergeError(f"Backup already exists: {backup}; no files changed.")
         shutil.copy2(destination, backup)

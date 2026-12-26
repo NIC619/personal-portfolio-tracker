@@ -1,133 +1,101 @@
-"""
-display.py
-
-Renders portfolio P&L to the terminal using the `rich` library.
-
-Produces two tables:
-  1. Per-position breakdown (symbol, broker, qty, avg cost, price, market value, unrealized P&L)
-  2. Portfolio summary (total value, cost basis, unrealized/realized P&L, overall return)
-"""
+"""Render the portfolio to the terminal with rich. Fits an 80-column window."""
 
 from __future__ import annotations
 
+from datetime import date
+
+from rich import box
 from rich.console import Console
 from rich.table import Table
-from rich import box
 from rich.text import Text
 
 from src.pnl_engine import PortfolioSummary, PositionPnL
 
-console = Console()
 
-
-def render(summary: PortfolioSummary, date_from: str | None = None, date_to: str | None = None) -> None:
-    """Print the full portfolio view to the terminal."""
+def render(
+    summary: PortfolioSummary, as_of: date, start: date | None = None,
+    snapshot: bool = False, console: Console | None = None,
+) -> None:
+    console = console or Console()
     console.print()
-    _render_positions_table(summary.positions)
+    if summary.positions:
+        console.print(_positions_table(summary.positions, as_of, snapshot))
+        if any(p.position.incomplete_history for p in summary.positions):
+            console.print("  [yellow]*[/yellow] Buys are missing from the export, so cost basis is unreliable.")
+    else:
+        console.print("  No open positions.")
     console.print()
-    _render_summary_table(summary, date_from=date_from, date_to=date_to)
+    console.print(_summary_table(summary, as_of, start, snapshot))
     console.print()
 
 
-# ---------------------------------------------------------------------------
-# Internal renderers
-# ---------------------------------------------------------------------------
-
-def _render_positions_table(positions: list[PositionPnL]) -> None:
+def _positions_table(positions: list[PositionPnL], as_of: date, snapshot: bool) -> Table:
     table = Table(
-        title="Open Positions",
-        box=box.ROUNDED,
-        show_header=True,
-        header_style="bold cyan",
-        title_style="bold white",
+        title=f"Positions at close of {as_of}" if snapshot else "Open positions",
+        box=box.SIMPLE_HEAD, header_style="bold cyan", title_style="bold", show_edge=False, pad_edge=False, collapse_padding=True,
     )
+    show_broker = len({p.position.broker for p in positions}) > 1
+    for name in ("Symbol", "Broker") if show_broker else ("Symbol",):
+        table.add_column(name, no_wrap=True)
+    for name in ("Qty", "Avg cost", "Price", "Value", "P&L", "P&L %"):
+        table.add_column(name, justify="right", no_wrap=True)
 
-    table.add_column("Symbol",         style="bold white",  justify="left",  no_wrap=True)
-    table.add_column("Broker",         style="dim",          justify="left",  no_wrap=True)
-    table.add_column("Qty",            justify="right",      no_wrap=True)
-    table.add_column("Avg Cost",       justify="right",      no_wrap=True)
-    table.add_column("Price",          justify="right",      no_wrap=True)
-    table.add_column("Mkt Value",      justify="right",      no_wrap=True)
-    table.add_column("Unr P&L ($)",    justify="right",      no_wrap=True)
-    table.add_column("Unr P&L (%)",    justify="right",      no_wrap=True)
-
-    has_incomplete = any(p.incomplete_history for p in positions)
-
-    for p in sorted(positions, key=lambda x: x.symbol):
-        symbol_cell = Text()
-        symbol_cell.append(p.symbol, style="bold white")
-        if p.incomplete_history:
-            symbol_cell.append(" *", style="bold yellow")
-
-        avg_cost_cell = Text()
-        avg_cost_cell.append(f"${p.avg_cost:,.2f}", style="yellow" if p.incomplete_history else "")
-
+    for p in sorted(positions, key=lambda p: (p.position.symbol, p.position.broker)):
+        symbol = Text(p.position.symbol, style="bold")
+        if p.position.incomplete_history:
+            symbol.append("*", style="yellow")
         table.add_row(
-            symbol_cell,
-            p.broker,
-            f"{p.quantity:,.4f}".rstrip("0").rstrip("."),
-            avg_cost_cell,
-            f"${p.current_price:,.2f}",
-            f"${p.market_value:,.2f}",
-            _pnl_text(p.unrealized_pnl, dollar=True),
-            _pnl_text(p.unrealized_pnl_pct, dollar=False),
+            symbol, *([p.position.broker.capitalize()] if show_broker else []),
+            f"{p.position.quantity:,.4f}".rstrip("0").rstrip("."),
+            _money(p.position.avg_cost), _money(p.price), _money(p.market_value),
+            _signed_money(p.unrealized_pnl), _signed_pct(p.unrealized_pct),
         )
+    return table
 
-    console.print(table)
 
-    if has_incomplete:
-        console.print(
-            "  [yellow]*[/yellow] Cost basis incomplete — CSV missing earlier buy history. "
-            "Re-export with a wider date range to fix.",
-            highlight=False,
+def _summary_table(summary: PortfolioSummary, as_of: date, start: date | None, snapshot: bool) -> Table:
+    table = Table(box=box.SIMPLE, show_header=False, title="Summary", title_style="bold")
+    table.add_column(style="dim")
+    table.add_column(justify="right")
+
+    table.add_row("Holdings", _money(summary.market_value))
+    if summary.cash is not None:
+        table.add_row("Cash", _money(summary.cash))
+        table.add_row("Account value", _money(summary.market_value + summary.cash))
+    table.add_row("Cost basis", _money(summary.cost_basis))
+    table.add_section()
+    table.add_row("Unrealized P&L", _signed_money(summary.unrealized_pnl))
+    if start:
+        table.add_row(f"From {start} to {as_of if snapshot else 'now'}:", "")
+    table.add_row("Realized P&L", _signed_money(summary.realized_pnl))
+    table.add_row("Dividends, interest & fees", _signed_money(summary.income))
+    if start is None:
+        table.add_row(
+            "Total P&L", _signed_money(summary.unrealized_pnl + summary.realized_pnl + summary.income)
         )
+        table.add_section()
+        if summary.net_deposits is not None:
+            table.add_row("Net deposits", _money(summary.net_deposits))
+        if summary.annualized_return_pct is not None:
+            table.add_row("Annualized return (XIRR)", _signed_pct(summary.annualized_return_pct))
+    return table
 
 
-def _render_summary_table(summary: PortfolioSummary, date_from: str | None = None, date_to: str | None = None) -> None:
-    if date_from or date_to:
-        range_parts = []
-        if date_from:
-            range_parts.append(f"from {date_from}")
-        if date_to:
-            range_parts.append(f"to {date_to}")
-        title = f"Portfolio Summary ({', '.join(range_parts)})"
-    else:
-        title = "Portfolio Summary"
-
-    table = Table(
-        title=title,
-        box=box.SIMPLE_HEAVY,
-        show_header=False,
-        title_style="bold white",
-        min_width=40,
-    )
-
-    table.add_column("Metric", style="dim",        justify="left")
-    table.add_column("Value",  style="bold white",  justify="right")
-
-    table.add_row("Market Value",     f"${summary.total_market_value:>12,.2f}")
-    table.add_row("Cost Basis",       f"${summary.total_cost_basis:>12,.2f}")
-    table.add_row("Unrealized P&L",   _pnl_text(summary.total_unrealized_pnl, dollar=True))
-    table.add_row("Realized P&L",     _pnl_text(summary.total_realized_pnl,   dollar=True))
-    table.add_row("Overall Return",   _pnl_text(summary.overall_return_pct,   dollar=False))
-
-    console.print(table)
+def _money(value: float | None) -> str:
+    if value is None:
+        return "—"
+    return f"{'-' if value < 0 else ''}${abs(value):,.2f}"
 
 
-def _pnl_text(value: float, dollar: bool) -> Text:
-    if value > 0:
-        color = "green"
-        prefix = "+"
-    elif value < 0:
-        color = "red"
-        prefix = ""
-    else:
-        color = "white"
-        prefix = ""
+def _signed(value: float | None, text: str) -> Text:
+    if value is None:
+        return Text("—", style="dim")
+    return Text(f"+{text}" if value > 0 else text, style="green" if value > 0 else "red" if value < 0 else "")
 
-    if dollar:
-        formatted = f"{prefix}${value:,.2f}"
-    else:
-        formatted = f"{prefix}{value:.2f}%"
 
-    return Text(formatted, style=color)
+def _signed_money(value: float | None) -> Text:
+    return _signed(value, _money(value))
+
+
+def _signed_pct(value: float | None) -> Text:
+    return _signed(value, "" if value is None else f"{value:.1f}%")

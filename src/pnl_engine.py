@@ -1,194 +1,97 @@
-"""
-pnl_engine.py
-
-Core P&L calculation module. Accepts:
-  - positions:       list of Position dicts/objects (from firstrade_parser or schwab_fetcher)
-  - prices:          dict of {symbol: current_price}
-  - realized_trades: list of RealizedTrade dicts/objects
-
-Produces:
-  - PositionPnL per open position (unrealized P&L)
-  - PortfolioSummary (aggregated metrics)
-
-All monetary values are in USD, rounded to 2 decimal places in output.
-"""
+"""Value a Ledger at given prices and compute portfolio-level returns."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Dict, List, Protocol, runtime_checkable
+from datetime import date
 
+from src.ledger import Ledger
+from src.models import Position
 
-# ---------------------------------------------------------------------------
-# Protocols — so this module works with dicts OR dataclass objects
-# ---------------------------------------------------------------------------
-
-@runtime_checkable
-class PositionLike(Protocol):
-    symbol: str
-    quantity: float
-    avg_cost: float
-    cost_basis: float
-    broker: str
-
-
-@runtime_checkable
-class RealizedTradeLike(Protocol):
-    symbol: str
-    quantity: float
-    buy_price: float
-    sell_price: float
-    realized_pnl: float
-    broker: str
-
-
-# ---------------------------------------------------------------------------
-# Output data structures
-# ---------------------------------------------------------------------------
 
 @dataclass
 class PositionPnL:
-    symbol: str
-    broker: str
-    quantity: float
-    avg_cost: float
-    current_price: float
-    market_value: float
-    cost_basis: float
-    unrealized_pnl: float
-    unrealized_pnl_pct: float
-    incomplete_history: bool = False   # cost basis may be understated — CSV missing early buys
+    position: Position
+    price: float | None  # None if no price was available
+
+    @property
+    def market_value(self) -> float | None:
+        return None if self.price is None else self.position.quantity * self.price
+
+    @property
+    def unrealized_pnl(self) -> float | None:
+        return None if self.price is None else self.market_value - self.position.cost_basis
+
+    @property
+    def unrealized_pct(self) -> float | None:
+        if self.price is None or not self.position.cost_basis:
+            return None
+        return self.unrealized_pnl / self.position.cost_basis * 100
 
 
 @dataclass
 class PortfolioSummary:
-    total_market_value: float
-    total_cost_basis: float
-    total_unrealized_pnl: float
-    total_realized_pnl: float
-    overall_return_pct: float
-    positions: List[PositionPnL]
+    positions: list[PositionPnL]
+    market_value: float            # priced positions only
+    cost_basis: float              # priced positions only
+    unrealized_pnl: float
+    realized_pnl: float            # within the requested period
+    income: float                  # within the requested period
+    cash: float | None             # None if the cash history is incomplete
+    net_deposits: float | None
+    annualized_return_pct: float | None
 
-    def display(self) -> str:
-        lines = [
-            "=" * 60,
-            "PORTFOLIO SUMMARY",
-            "=" * 60,
-            f"  Market Value:      ${self.total_market_value:>12,.2f}",
-            f"  Cost Basis:        ${self.total_cost_basis:>12,.2f}",
-            f"  Unrealized P&L:    ${self.total_unrealized_pnl:>12,.2f}",
-            f"  Realized P&L:      ${self.total_realized_pnl:>12,.2f}",
-            f"  Overall Return:    {self.overall_return_pct:>11.2f}%",
-            "-" * 60,
-            f"  {'Symbol':<8} {'Broker':<12} {'Qty':>6}  {'AvgCost':>8}  {'Price':>8}  "
-            f"{'MktVal':>10}  {'UnrPnL$':>10}  {'UnrPnL%':>8}",
-            "-" * 60,
-        ]
-        for p in sorted(self.positions, key=lambda x: x.symbol):
-            pnl_sign = "+" if p.unrealized_pnl >= 0 else ""
-            lines.append(
-                f"  {p.symbol:<8} {p.broker:<12} {p.quantity:>6.2f}  "
-                f"${p.avg_cost:>7.2f}  ${p.current_price:>7.2f}  "
-                f"${p.market_value:>9,.2f}  "
-                f"{pnl_sign}${p.unrealized_pnl:>9,.2f}  "
-                f"{pnl_sign}{p.unrealized_pnl_pct:>7.2f}%"
-            )
-        lines.append("=" * 60)
-        return "\n".join(lines)
-
-
-# ---------------------------------------------------------------------------
-# Engine
-# ---------------------------------------------------------------------------
 
 def calculate(
-    positions: List,
-    prices: Dict[str, float],
-    realized_trades: List,
+    ledger: Ledger, prices: dict[str, float], as_of: date, start: date | None = None
 ) -> PortfolioSummary:
-    """
-    Compute full portfolio P&L.
+    """`start` limits realized P&L and income; positions always reflect all history."""
+    positions = [PositionPnL(p, prices.get(p.symbol)) for p in ledger.positions]
+    priced = [p for p in positions if p.price is not None]
+    market_value = sum(p.market_value for p in priced)
+    cost_basis = sum(p.position.cost_basis for p in priced)
 
-    Args:
-        positions:       Open positions (Position objects or compatible dicts).
-        prices:          Current market prices keyed by symbol.
-        realized_trades: Closed trade records for realized P&L.
-
-    Returns:
-        PortfolioSummary with per-position and aggregate metrics.
-    """
-    position_pnls = []
-
-    for pos in positions:
-        symbol, qty, avg_cost, cost_basis, broker, incomplete = _unpack_position(pos)
-
-        price = prices.get(symbol)
-        if price is None:
-            import warnings
-            warnings.warn(f"No price found for {symbol} — skipping from unrealized P&L.")
-            continue
-
-        market_value = qty * price
-        unrealized_pnl = (price - avg_cost) * qty
-        unrealized_pnl_pct = (unrealized_pnl / cost_basis * 100) if cost_basis != 0 else 0.0
-
-        position_pnls.append(
-            PositionPnL(
-                symbol=symbol,
-                broker=broker,
-                quantity=qty,
-                avg_cost=round(avg_cost, 4),
-                current_price=round(price, 4),
-                market_value=round(market_value, 2),
-                cost_basis=round(cost_basis, 2),
-                unrealized_pnl=round(unrealized_pnl, 2),
-                unrealized_pnl_pct=round(unrealized_pnl_pct, 4),
-                incomplete_history=incomplete,
-            )
-        )
-
-    total_market_value = sum(p.market_value for p in position_pnls)
-    total_cost_basis = sum(p.cost_basis for p in position_pnls)
-    total_unrealized_pnl = sum(p.unrealized_pnl for p in position_pnls)
-    total_realized_pnl = sum(_unpack_realized_pnl(t) for t in realized_trades)
-
-    overall_return_pct = (
-        (total_unrealized_pnl + total_realized_pnl) / total_cost_basis * 100
-        if total_cost_basis != 0
-        else 0.0
-    )
+    annualized = None
+    if ledger.cash_complete and len(priced) == len(positions) and start is None:
+        flows = [(t.day, -t.amount) for t in ledger.transfers]
+        rate = xirr(flows + [(as_of, market_value + ledger.cash)])
+        annualized = None if rate is None else rate * 100
 
     return PortfolioSummary(
-        total_market_value=round(total_market_value, 2),
-        total_cost_basis=round(total_cost_basis, 2),
-        total_unrealized_pnl=round(total_unrealized_pnl, 2),
-        total_realized_pnl=round(total_realized_pnl, 2),
-        overall_return_pct=round(overall_return_pct, 4),
-        positions=position_pnls,
+        positions=positions,
+        market_value=market_value,
+        cost_basis=cost_basis,
+        unrealized_pnl=market_value - cost_basis,
+        realized_pnl=sum(t.realized_pnl for t in ledger.realized if start is None or t.sell_date >= start),
+        income=sum(t.amount for t in ledger.income if start is None or t.day >= start),
+        cash=ledger.cash if ledger.cash_complete else None,
+        net_deposits=sum(t.amount for t in ledger.transfers) if ledger.cash_complete else None,
+        annualized_return_pct=annualized,
     )
 
 
-# ---------------------------------------------------------------------------
-# Internal helpers — support both dataclass objects and plain dicts
-# ---------------------------------------------------------------------------
+def xirr(flows: list[tuple[date, float]]) -> float | None:
+    """Money-weighted annual return: the rate at which dated cash flows net to zero.
 
-def _unpack_position(pos) -> tuple:
-    if isinstance(pos, dict):
-        return (
-            pos["symbol"],
-            float(pos["quantity"]),
-            float(pos["avg_cost"]),
-            float(pos["cost_basis"]),
-            pos.get("broker", "unknown"),
-            bool(pos.get("incomplete_history", False)),
-        )
-    return (
-        pos.symbol, pos.quantity, pos.avg_cost, pos.cost_basis, pos.broker,
-        getattr(pos, "incomplete_history", False),
-    )
+    Money paid in is negative, money received (including final value) positive.
+    Returns None for under a year of history, where annualizing misleads.
+    """
+    if not any(a < 0 for _, a in flows) or not any(a > 0 for _, a in flows):
+        return None
+    first = min(day for day, _ in flows)
+    if (max(day for day, _ in flows) - first).days < 365:
+        return None
 
+    def npv(rate: float) -> float:
+        return sum(a / (1 + rate) ** ((day - first).days / 365) for day, a in flows)
 
-def _unpack_realized_pnl(trade) -> float:
-    if isinstance(trade, dict):
-        return float(trade["realized_pnl"])
-    return float(trade.realized_pnl)
+    low, high = -0.99, 100.0
+    if npv(low) * npv(high) > 0:
+        return None
+    for _ in range(200):
+        mid = (low + high) / 2
+        if npv(low) * npv(mid) <= 0:
+            high = mid
+        else:
+            low = mid
+    return (low + high) / 2

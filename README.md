@@ -4,12 +4,12 @@ A self-hosted CLI tool that aggregates positions and transactions from **Charles
 
 ## Features
 
-- Realized and unrealized P&L across both brokers in one table
-- FIFO cost basis from CSV exports (both Firstrade and Schwab)
-- Live prices via Yahoo Finance (free, no API key)
-- Local price cache (15-min TTL) to avoid redundant fetches
-- Date range filtering — snapshot your portfolio at any point in time
-- Flags positions where CSV history is incomplete
+- Realized and unrealized P&L across both brokers, with FIFO cost basis including fees
+- Dividends, interest and account fees counted in total P&L
+- Cash balance, net deposits and money-weighted annual return (XIRR)
+- Portfolio snapshots on any past date, at that day's prices
+- Prices from Yahoo Finance (free, no API key), cached for 15 minutes
+- Warnings for missing history, outdated exports and unsupported share changes
 
 ## Setup
 
@@ -21,13 +21,12 @@ source .venv/bin/activate   # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
 ```
 
-### 2. Configure
+To see it work before exporting anything, run `python main.py --demo`.
 
-```bash
-cp config.yaml.template config.yaml
-```
+### 2. Configure (optional)
 
-The defaults work out of the box if you place your exports in `data/`. No credentials needed.
+Exports in `data/` are found automatically. To keep them elsewhere, copy
+`config.yaml.template` to `config.yaml` and edit the paths.
 
 ### 3. Export your transaction history
 
@@ -55,13 +54,13 @@ python main.py
 python main.py --firstrade
 python main.py --schwab-csv
 
-# Use cached prices instead of fetching live
+# Use cached prices only, without going online
 python main.py --no-prices
 
 # Filter by date range
 python main.py --from 2024-01-01 --to 2024-12-31
 
-# Portfolio state as of a specific date
+# Portfolio on a specific date, at that day's closing prices
 python main.py --to 2025-05-31
 
 # Realized P&L from a start date onward
@@ -75,7 +74,7 @@ python main.py --merge ~/Downloads/recent_transactions.csv
 
 After the first full-history export, you can export only the recent months. Include
 some overlap with the existing file. `--merge` detects the broker from the CSV
-header and updates `data/firstrade_export.csv` or `data/schwab_export.csv`.
+header and updates that broker's existing export.
 
 The merge keeps existing rows **before the new file's first transaction day** and
 then appends **every** row from the new file, including identical trades. The new
@@ -91,7 +90,7 @@ Use `--force` to proceed after reviewing a warning:
 python main.py --merge ~/Downloads/recent_transactions.csv --force
 ```
 
-The previous export is backed up as `data/<broker>_export.YYYY-MM-DD.csv` before
+The previous export is backed up beside it as `<broker>_export.YYYY-MM-DD.csv` before
 the merged file is written. If that day's backup already exists, the merge stops
 without overwriting it. If no export exists yet, `--merge` saves the new file as
 the initial export. To preserve FIFO cost basis, the first export still needs
@@ -104,48 +103,52 @@ the full available trade history.
 | *(none)* | Both Firstrade and Schwab CSVs |
 | `--firstrade` | Firstrade CSV only |
 | `--schwab-csv` | Schwab CSV only |
-| `--from YYYY-MM-DD` | Realized P&L start date (inclusive) |
-| `--to YYYY-MM-DD` | Portfolio snapshot and P&L end date (inclusive) |
-| `--no-prices` | Skip yfinance fetch, use cached prices |
+| `--demo` | Use the bundled mock exports |
+| `--from YYYY-MM-DD` | Count realized P&L and income from this date (inclusive) |
+| `--to YYYY-MM-DD` | Show the portfolio as of this date, at that day's prices |
+| `--no-prices` | Cached prices only, never go online |
+| `--refresh` | Refetch prices even if cached under 15 minutes ago |
 | `--merge NEW.csv` | Merge a new broker CSV export into the existing one |
 | `--force` | Permit a merge despite a date range warning (requires `--merge`) |
-| `--config PATH` | Path to config file (default: `config.yaml`) |
+| `--config PATH` | Path to config file (default: `config.yaml`, if present) |
 
 ## Project Structure
 
 ```
-portfolio-tracker/
-├── main.py                  # Entry point
-├── config.yaml              # Your paths (gitignored)
-├── config.yaml.template     # Safe-to-commit config template
-├── data/
-│   ├── firstrade_export.csv # Firstrade CSV export (gitignored)
-│   ├── schwab_export.csv    # Schwab CSV export (gitignored)
-│   ├── firstrade_mock.csv   # Mock data for tests
-│   └── cache.json           # Local price cache (gitignored)
-├── src/
-│   ├── firstrade_parser.py  # Parses Firstrade CSV, FIFO cost basis
-│   ├── schwab_parser.py     # Parses Schwab CSV, FIFO cost basis
-│   ├── schwab_fetcher.py    # Schwab API client (for future use)
-│   ├── price_fetcher.py     # Yahoo Finance prices with local cache
-│   ├── aggregator.py        # Merges positions from multiple brokers
-│   ├── pnl_engine.py        # Unrealized + realized P&L calculations
-│   └── display.py           # Rich terminal table rendering
-└── tests/
-    └── test_pnl.py          # P&L validation against known mock data
+main.py                    # CLI: load exports, replay, price, render
+src/
+├── models.py              # Transaction, Position, RealizedTrade
+├── firstrade_parser.py    # Firstrade CSV -> Transactions
+├── schwab_parser.py       # Schwab CSV -> Transactions
+├── csv_utils.py           # Number parsing shared by the parsers
+├── ledger.py              # Transactions -> positions, realized trades, cash (all FIFO logic)
+├── pnl_engine.py          # Ledger + prices -> P&L and XIRR
+├── price_fetcher.py       # Yahoo Finance prices with local cache
+├── export_merger.py       # --merge
+└── display.py             # Terminal tables
+tests/                     # unittest, no network needed
+data/                      # Exports and price cache (gitignored), mock exports
 ```
+
+To add a broker, write a parser that returns a `ParsedExport` and add it to
+`PARSERS` in `main.py`. For `--merge`, also teach `export_merger.py` its header.
 
 ## Running Tests
 
 ```bash
-python tests/test_pnl.py
+python -m unittest discover tests
 ```
 
-Validates FIFO matching, partial lot consumption, dividend skipping, and all portfolio-level metrics against hand-calculated expected values.
+## How the numbers work
+
+- **Total P&L** is unrealized + realized + dividends, interest and fees. If every deposit is in the export, it equals account value minus net deposits.
+- **Annualized return (XIRR)** accounts for when you moved money in and out. It is hidden with `--from`, with under a year of history, if a price is missing, or if cash ever goes negative (which means deposits are missing or margin was used).
+- **`--from`** limits realized P&L and income only. Unrealized P&L always covers the whole holding period.
 
 ## Known Limitations
 
-- **CSV ordering:** Neither Firstrade nor Schwab exports include timestamps. Same-day trades are assumed buy-then-sell. Genuine same-day sell-then-buy sequences may produce slightly different cost basis.
-- **CSV history:** If your export doesn't go back to your first trade in a symbol, that position is flagged with `*` and the cost basis will be understated. Re-export with the maximum date range to fix.
-- **Schwab cost basis:** Reflects what Schwab records — may differ for positions transferred in from another broker.
-- **Prices:** Yahoo Finance data is delayed ~15 min and occasionally unavailable for thinly traded symbols. Those positions are excluded from the unrealized P&L calculation with a warning.
+- **CSV history:** If your export doesn't reach back to your first trade in a symbol, the position is marked `*` and a warning shows how many shares are unaccounted for.
+- **Same-day trades:** Exports have no timestamps, so buys are assumed to come before sells.
+- **Splits:** Schwab `Stock Split` rows are applied. Reverse splits, transferred shares, short sales and options are not supported; other rows that change a share count print a warning.
+- **Taxes:** Wash sales are not adjusted for, so realized P&L may differ from your 1099-B.
+- **Prices:** Yahoo data can be delayed or missing. Positions without a price show `—` and are left out of totals.
